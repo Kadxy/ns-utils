@@ -117,6 +117,7 @@ Authorization: Bearer <api_key>
 | Method | Path | Auth | 说明 |
 |---|---|---|---|
 | `GET` | `/healthz` | 否 | 健康检查 |
+| `GET` | `/` 或 `/api` | 是 | 接口清单与参数自描述 |
 | `GET` | `/api/posts` | 是 | 搜索归档帖子 |
 | `GET` | `/api/posts/{id}` | 是 | 获取单帖详情与正文（按需抓取并缓存） |
 | `GET` | `/api/posts/{id}/comments` | 是 | 获取单帖评论列表（支持分页） |
@@ -130,10 +131,10 @@ Authorization: Bearer <api_key>
 | 参数 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
 | `q` | string | - | 关键词检索（匹配 `title` / `desc` / `content`），支持空格（AND）、`\|`（OR）、`-词`（NOT） |
-| `board` | string | - | 版块 slug（如 `trade`、`daily`） |
+| `board` | string | - | 版块 slug，支持逗号分隔多选（如 `trade,info`） |
 | `author` | string | - | 作者名（模糊匹配） |
-| `days` | int | - | 最近 N 天 |
-| `since` | string | - | 起始时间（Unix 秒时间戳或 `YYYY-MM-DD`，优先级低于 `days`） |
+| `days` | int | - | 最近 N 天（正整数，非法值返回 `400`） |
+| `since` | string | - | 起始时间（Unix 秒时间戳、`YYYY-MM-DD` 或 RFC3339，优先级低于 `days`，非法值返回 `400`） |
 | `limit` | int | `20` | 返回条数（最大 `200`） |
 | `offset` | int | `0` | 偏移量 |
 
@@ -168,6 +169,9 @@ Authorization: Bearer <api_key>
 |---|---|---|
 | `refresh` | `1` / `true` | 忽略缓存，强制重新抓取 |
 | `no_fetch` | `1` / `true` | 仅读取本地数据库，不发起外部请求 |
+| `include_comments` | `1` / `true` | 同时返回第 1 页评论（`comments`、`comments_count`、`comments_total_pages`），未缓存时与正文复用同一次抓取 |
+
+上游帖子不存在时返回 `404` JSON。
 
 响应：
 

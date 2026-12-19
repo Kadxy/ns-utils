@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -13,6 +14,8 @@ import (
 
 	xhtml "golang.org/x/net/html"
 )
+
+var ErrPostNotFound = errors.New("post not found (HTTP 404)")
 
 type Comment struct {
 	ID        int64    `json:"id"`
@@ -48,20 +51,9 @@ func (a *App) ServeAPI(ctx context.Context) error {
 		listen = ":8792"
 	}
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-	})
-	mux.Handle("GET /api/posts", a.withAPIKey(key, http.HandlerFunc(a.handleListPosts)))
-	mux.Handle("GET /api/posts/{id}", a.withAPIKey(key, http.HandlerFunc(a.handleGetPost)))
-	mux.Handle("GET /api/posts/{id}/comments", a.withAPIKey(key, http.HandlerFunc(a.handleGetComments)))
-	mux.Handle("GET /api/stats", a.withAPIKey(key, http.HandlerFunc(a.handleStats)))
-	mux.Handle("POST /api/cookie", a.withAPIKey(key, http.HandlerFunc(a.handleUpdateCookie)))
-	mux.Handle("PUT /api/cookie", a.withAPIKey(key, http.HandlerFunc(a.handleUpdateCookie)))
-
 	srv := &http.Server{
 		Addr:              listen,
-		Handler:           mux,
+		Handler:           a.apiHandler(key),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -77,6 +69,89 @@ func (a *App) ServeAPI(ctx context.Context) error {
 		return err
 	}
 	return nil
+}
+
+func (a *App) apiHandler(key string) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+	mux.Handle("GET /{$}", a.withAPIKey(key, http.HandlerFunc(a.handleAPIIndex)))
+	mux.Handle("GET /api", a.withAPIKey(key, http.HandlerFunc(a.handleAPIIndex)))
+	mux.Handle("GET /api/posts", a.withAPIKey(key, http.HandlerFunc(a.handleListPosts)))
+	mux.Handle("GET /api/posts/{id}", a.withAPIKey(key, http.HandlerFunc(a.handleGetPost)))
+	mux.Handle("GET /api/posts/{id}/comments", a.withAPIKey(key, http.HandlerFunc(a.handleGetComments)))
+	mux.Handle("GET /api/stats", a.withAPIKey(key, http.HandlerFunc(a.handleStats)))
+	mux.Handle("POST /api/cookie", a.withAPIKey(key, http.HandlerFunc(a.handleUpdateCookie)))
+	mux.Handle("PUT /api/cookie", a.withAPIKey(key, http.HandlerFunc(a.handleUpdateCookie)))
+	return mux
+}
+
+func (a *App) handleAPIIndex(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"service": "ns-utils",
+		"auth":    "Authorization: Bearer <api_key> (not required for /healthz)",
+		"endpoints": []map[string]any{
+			{
+				"method":      "GET",
+				"path":        "/healthz",
+				"auth":        false,
+				"description": "Health check",
+			},
+			{
+				"method":      "GET",
+				"path":        "/api/posts",
+				"auth":        true,
+				"description": "Search archived posts",
+				"params": map[string]string{
+					"q":      "keyword query (space=AND, |=OR, -term=NOT)",
+					"board":  "board slug, comma-separated for multiple (e.g. trade,info)",
+					"author": "author name (substring match)",
+					"days":   "recent N days (positive integer, takes precedence over since)",
+					"since":  "start time (unix seconds, YYYY-MM-DD, or RFC3339)",
+					"limit":  "page size (default 20, max 200)",
+					"offset": "offset (default 0)",
+				},
+			},
+			{
+				"method":      "GET",
+				"path":        "/api/posts/{id}",
+				"auth":        true,
+				"description": "Get post detail and body (fetches and caches on demand)",
+				"params": map[string]string{
+					"refresh":          "1 or true to bypass cache and re-fetch",
+					"no_fetch":         "1 or true to read local DB only",
+					"include_comments": "1 or true to also return page 1 comments",
+				},
+			},
+			{
+				"method":      "GET",
+				"path":        "/api/posts/{id}/comments",
+				"auth":        true,
+				"description": "Fetch live comments for a post",
+				"params": map[string]string{
+					"page": "comment page number (default 1)",
+				},
+			},
+			{
+				"method":      "GET",
+				"path":        "/api/stats",
+				"auth":        true,
+				"description": "Archive stats and runtime state",
+			},
+			{
+				"method":      "POST / PUT",
+				"path":        "/api/cookie",
+				"auth":        true,
+				"description": "Update NodeSeek cookie online without restart",
+				"body": map[string]string{
+					"cookie": "required, full Cookie header value",
+					"my_uid": "optional, >0 to update UID",
+					"verify": "optional bool (default true), verify via credit API before saving",
+				},
+			},
+		},
+	})
 }
 
 func (a *App) withAPIKey(want string, next http.Handler) http.Handler {
@@ -103,17 +178,42 @@ func (a *App) handleListPosts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	limit, _ := strconv.Atoi(q.Get("limit"))
-	offset, _ := strconv.Atoi(q.Get("offset"))
+	var limit, offset int
+	if s := strings.TrimSpace(q.Get("limit")); s != "" {
+		v, err := strconv.Atoi(s)
+		if err != nil || v <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid limit parameter (must be a positive integer)"})
+			return
+		}
+		limit = v
+	}
+	if s := strings.TrimSpace(q.Get("offset")); s != "" {
+		v, err := strconv.Atoi(s)
+		if err != nil || v < 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid offset parameter (must be a non-negative integer)"})
+			return
+		}
+		offset = v
+	}
 
 	var since int64
-	if days, err := strconv.Atoi(q.Get("days")); err == nil && days > 0 {
+	if ds := strings.TrimSpace(q.Get("days")); ds != "" {
+		days, err := strconv.Atoi(ds)
+		if err != nil || days <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid days parameter (must be a positive integer)"})
+			return
+		}
 		since = time.Now().AddDate(0, 0, -days).Unix()
 	} else if s := strings.TrimSpace(q.Get("since")); s != "" {
-		if ts, err := strconv.ParseInt(s, 10, 64); err == nil {
+		if ts, err := strconv.ParseInt(s, 10, 64); err == nil && ts > 0 {
 			since = ts
 		} else if t, err := time.ParseInLocation("2006-01-02", s, Shanghai); err == nil {
 			since = t.Unix()
+		} else if t, err := time.Parse(time.RFC3339, s); err == nil {
+			since = t.Unix()
+		} else {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid since parameter (use unix timestamp, YYYY-MM-DD, or RFC3339)"})
+			return
 		}
 	}
 
@@ -148,8 +248,9 @@ func (a *App) handleGetPost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	q := r.URL.Query()
-	refresh := q.Get("refresh") == "1" || q.Get("refresh") == "true"
-	noFetch := q.Get("no_fetch") == "1" || q.Get("no_fetch") == "true"
+	refresh := parseBoolQuery(q.Get("refresh"))
+	noFetch := parseBoolQuery(q.Get("no_fetch"))
+	includeComments := parseBoolQuery(q.Get("include_comments"))
 
 	post, err := a.DB.GetPost(id)
 	if err != nil {
@@ -158,7 +259,26 @@ func (a *App) handleGetPost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if post != nil && post.HasContent && !refresh {
-		writeJSON(w, http.StatusOK, map[string]any{"cached": true, "post": post})
+		if !includeComments || noFetch {
+			writeJSON(w, http.StatusOK, map[string]any{"cached": true, "post": post})
+			return
+		}
+		page, err := a.getPostPage(r.Context(), id, 1)
+		if err != nil {
+			writeUpstreamErr(w, err, post)
+			return
+		}
+		comments := page.Comments
+		if comments == nil {
+			comments = []Comment{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"cached":               true,
+			"post":                 post,
+			"comments":             comments,
+			"comments_count":       len(comments),
+			"comments_total_pages": page.TotalPages,
+		})
 		return
 	}
 	if noFetch {
@@ -170,13 +290,9 @@ func (a *App) handleGetPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	page, err := a.FetchPostPage(r.Context(), id, 1)
+	page, err := a.getPostPage(r.Context(), id, 1)
 	if err != nil {
-		resp := map[string]any{"error": err.Error()}
-		if post != nil {
-			resp["post"] = post
-		}
-		writeJSON(w, http.StatusBadGateway, resp)
+		writeUpstreamErr(w, err, post)
 		return
 	}
 	if page.Body == "" {
@@ -192,7 +308,17 @@ func (a *App) handleGetPost(w http.ResponseWriter, r *http.Request) {
 		log.Printf("[api] save post-%d content failed: %v", id, err)
 	}
 	post, _ = a.DB.GetPost(id)
-	writeJSON(w, http.StatusOK, map[string]any{"cached": false, "post": post})
+	resp := map[string]any{"cached": false, "post": post}
+	if includeComments {
+		comments := page.Comments
+		if comments == nil {
+			comments = []Comment{}
+		}
+		resp["comments"] = comments
+		resp["comments_count"] = len(comments)
+		resp["comments_total_pages"] = page.TotalPages
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (a *App) handleGetComments(w http.ResponseWriter, r *http.Request) {
@@ -202,13 +328,18 @@ func (a *App) handleGetComments(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pageNum := 1
-	if p, err := strconv.Atoi(r.URL.Query().Get("page")); err == nil && p > 0 {
+	if ps := strings.TrimSpace(r.URL.Query().Get("page")); ps != "" {
+		p, err := strconv.Atoi(ps)
+		if err != nil || p <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid page parameter (must be a positive integer)"})
+			return
+		}
 		pageNum = p
 	}
 
-	page, err := a.FetchPostPage(r.Context(), id, pageNum)
+	page, err := a.getPostPage(r.Context(), id, pageNum)
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		writeUpstreamErr(w, err, nil)
 		return
 	}
 	comments := page.Comments
@@ -293,7 +424,32 @@ func (a *App) handleUpdateCookie(w http.ResponseWriter, r *http.Request) {
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+}
+
+func parseBoolQuery(v string) bool {
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
+func writeUpstreamErr(w http.ResponseWriter, err error, post *Post) {
+	status := http.StatusBadGateway
+	if errors.Is(err, ErrPostNotFound) {
+		status = http.StatusNotFound
+	}
+	resp := map[string]any{"error": err.Error()}
+	if post != nil {
+		resp["post"] = post
+	}
+	writeJSON(w, status, resp)
+}
+
+func (a *App) getPostPage(ctx context.Context, id int64, page int) (ParsedPage, error) {
+	if a.fetchPage != nil {
+		return a.fetchPage(ctx, id, page)
+	}
+	return a.FetchPostPage(ctx, id, page)
 }
 
 func (a *App) FetchPostPage(ctx context.Context, id int64, page int) (ParsedPage, error) {
@@ -310,7 +466,7 @@ func (a *App) FetchPostPage(ctx context.Context, id int64, page int) (ParsedPage
 		return ParsedPage{}, fmt.Errorf("cloudflare challenge (HTTP 403)")
 	}
 	if st == 404 {
-		return ParsedPage{}, fmt.Errorf("post not found (HTTP 404)")
+		return ParsedPage{}, ErrPostNotFound
 	}
 	if st != 200 {
 		return ParsedPage{}, fmt.Errorf("upstream HTTP %d", st)
@@ -329,9 +485,13 @@ func ParsePostPage(page string) ParsedPage {
 	walk = func(n *xhtml.Node) {
 		if n.Type == xhtml.ElementNode {
 			if res.Title == "" && hasClass(n, "post-title-link") {
-				res.Title = strings.TrimSpace(extractText(n))
+				res.Title = normalizeInline(extractText(n))
 			} else if res.Title == "" && n.Data == "h1" && n.Parent != nil && hasClass(n.Parent, "post-title") {
-				res.Title = strings.TrimSpace(extractText(n))
+				if link := findFirst(n, func(c *xhtml.Node) bool { return hasClass(c, "post-title-link") }); link != nil {
+					res.Title = normalizeInline(extractText(link))
+				} else {
+					res.Title = normalizeInline(extractTitleText(n))
+				}
 			}
 
 			if hasClass(n, "pager-pos") {
@@ -525,6 +685,40 @@ func extractImages(root *xhtml.Node) []string {
 	}
 	walk(root)
 	return imgs
+}
+
+func extractTitleText(root *xhtml.Node) string {
+	var b strings.Builder
+	var walk func(*xhtml.Node)
+	walk = func(n *xhtml.Node) {
+		if n.Type == xhtml.TextNode {
+			b.WriteString(n.Data)
+			return
+		}
+		if n.Type == xhtml.ElementNode {
+			if n.Data == "script" || n.Data == "style" || hasClassContaining(n, "badge") {
+				return
+			}
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(root)
+	return b.String()
+}
+
+func hasClassContaining(n *xhtml.Node, sub string) bool {
+	for _, c := range strings.Fields(getAttr(n, "class")) {
+		if strings.Contains(strings.ToLower(c), sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeInline(s string) string {
+	return strings.Join(strings.Fields(s), " ")
 }
 
 func normalizeLines(s string) string {

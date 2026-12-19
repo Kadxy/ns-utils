@@ -19,11 +19,12 @@ func mustShanghai() *time.Location {
 }
 
 type App struct {
-	Cfg   Config
-	State *State
-	DB    *PostDB
-	http  *req.Client
-	bark  *http.Client
+	Cfg       Config
+	State     *State
+	DB        *PostDB
+	http      *req.Client
+	bark      *http.Client
+	fetchPage func(ctx context.Context, id int64, page int) (ParsedPage, error)
 }
 
 func NewApp(cfg Config, st *State, db *PostDB) *App {

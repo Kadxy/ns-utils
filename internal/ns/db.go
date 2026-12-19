@@ -181,8 +181,22 @@ func (p *PostDB) QueryPosts(f PostFilter) ([]Post, int64, error) {
 	var args []any
 
 	if f.Board != "" {
-		conds = append(conds, "lower(board) = ?")
-		args = append(args, strings.ToLower(strings.TrimSpace(f.Board)))
+		var boards []string
+		for _, b := range strings.Split(f.Board, ",") {
+			if b = strings.ToLower(strings.TrimSpace(b)); b != "" {
+				boards = append(boards, b)
+			}
+		}
+		if len(boards) == 1 {
+			conds = append(conds, "lower(board) = ?")
+			args = append(args, boards[0])
+		} else if len(boards) > 1 {
+			ph := strings.Repeat("?,", len(boards))
+			conds = append(conds, "lower(board) IN ("+ph[:len(ph)-1]+")")
+			for _, b := range boards {
+				args = append(args, b)
+			}
+		}
 	}
 	if f.Author != "" {
 		conds = append(conds, "lower(author) LIKE ?")
