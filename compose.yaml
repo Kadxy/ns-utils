@@ -1,0 +1,12 @@
+services:
+  ns-utils:
+    build: .
+    container_name: ns-utils
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8792:8792"
+    environment:
+      - TZ=Asia/Shanghai
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+      - ./data:/app/data

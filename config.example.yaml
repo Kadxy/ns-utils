@@ -1,0 +1,33 @@
+cookie: ""
+my_uid: 0
+proxy: ""
+
+bark:
+  url: "https://api.day.app/YOUR_KEY"
+  encrypt_key: ""
+  group: "NodeSeek"
+  icon: "https://www.nodeseek.com/static/image/favicon/android-chrome-192x192.png"
+
+checkin:
+  enabled: true
+  random: true          # true=随机签到, false=固定签到
+  time: "08:30"         # Asia/Shanghai
+  jitter_minutes: 30
+
+dm:
+  enabled: true
+  interval_seconds: 120
+  include_system: true
+
+rss:
+  enabled: true
+  archive: true         # 归档到 data/posts.db
+  interval_seconds: 60
+  rules: []             # RE2 正则，如 "(?i)(dmit|瓦工).*(特价|补货)"
+  blocked: []           # 屏蔽正则，如 "收|求|抽奖"
+  boards: []            # 版块 slug，如 ["trade", "info"]
+
+api:
+  enabled: true
+  listen: ":8792"
+  api_key: ""           # 留空时不启动 HTTP API
